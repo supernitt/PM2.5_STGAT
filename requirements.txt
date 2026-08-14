@@ -1,0 +1,33 @@
+# Core scientific stack
+numpy>=1.24
+pandas>=2.0
+scipy>=1.11
+scikit-learn>=1.3
+pyyaml>=6.0
+
+# Deep learning (ST-GAT Stage 1)
+torch>=2.1           # CPU or CUDA — install the CUDA variant if GPU is available
+                     # See: https://pytorch.org/get-started/locally/
+
+# Geospatial / GWR (Stage 2)
+mgwr>=2.1.2
+libpysal>=4.9
+esda>=2.5
+
+# TabNet benchmark
+pytorch-tabnet>=4.1
+
+# XGBoost benchmark
+xgboost>=2.0
+
+# GEE data extraction scripts
+earthengine-api>=0.1.380
+geemap>=0.30
+
+# Raster I/O (mapping stage)
+rasterio>=1.3
+geopandas>=0.14
+
+# Plotting / report
+matplotlib>=3.8
+seaborn>=0.13

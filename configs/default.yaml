@@ -1,0 +1,224 @@
+# =====================================================================
+# Default configuration — PM2.5 ST-GAT pipeline (northeastern Thailand)
+# =====================================================================
+
+paths:
+  panel_file:  "data/panel.csv"          # station-day panel (relative to project root)
+  output_dir:  "./outputs"
+
+# ---------------------------------------------------------------------
+# Study area filter applied at load time
+# Northeastern Thailand (Isan region, Khorat plateau): provinces Nakhon
+# Ratchasima, Khon Kaen, Udon Thani, Ubon Ratchathani, etc.
+# Approx. lat 14.0–18.5°N, lon 100.5–106.0°E
+# ---------------------------------------------------------------------
+study_area:
+  lat_min: 14.0
+  lat_max: 18.5
+  lon_min: 100.5
+  lon_max: 106.0
+  # The lat/lon box above is a rectangle and Isan's real boundary is not,
+  # so the box also catches a few stations that are administratively in
+  # Central Thailand or the Lower North. Verified against each station's
+  # own province field in data/Air4Thai_station.csv (2026-07-07):
+  exclude_stations:
+    - "105t"  # Nakhon Nayok        (Central Thailand)
+    - "20t"   # Pathum Thani        (Central Thailand / Bangkok metro)
+    - "21t"   # Phra Nakhon Si Ayutthaya (Central Thailand)
+    - "o65"   # Phra Nakhon Si Ayutthaya (Central Thailand)
+    - "99t"   # Lopburi             (Central Thailand)
+    - "24t"   # Saraburi            (Central Thailand)
+    - "25t"   # Saraburi            (Central Thailand)
+    - "97t"   # Phetchabun          (Lower-Northern Thailand)
+
+# ---------------------------------------------------------------------
+# Column names in the panel CSV
+# Predictor set (17 variables):
+#   Satellite aerosol : aod  (MAIAC MCD19A2)
+#   TROPOMI gases     : no2, so2, o3, co, hcho
+#   Meteorological    : t2m, rh, ws, blh, prec, ssr, sp  (ERA5-Land / ERA5)
+#   Source proxy      : frp  (VIIRS)
+#   Vegetation        : ndvi (MOD13A2)
+#   Static surface    : elev (SRTM), pop (GPWv4)
+# Wind components used for graph edge weights (not model input features):
+#   u10, v10 (ERA5-Land) — used to derive wind direction in graph_builder
+# ---------------------------------------------------------------------
+columns:
+  station_id: "station_id"
+  date:       "date"
+  lat:        "lat"
+  lon:        "lon"
+  target:     "pm25"
+  aod:        "aod"
+  tropomi:    ["no2", "so2", "o3", "co", "hcho"]
+  meteo:      ["t2m", "rh", "ws", "blh", "prec", "ssr", "sp"]
+  ancillary:  ["frp", "ndvi", "elev", "pop", "doy_sin", "doy_cos"]
+  wind_u:     "u10"    # ERA5-Land 10-m U-wind component (for graph edges)
+  wind_v:     "v10"    # ERA5-Land 10-m V-wind component (for graph edges)
+
+# ---------------------------------------------------------------------
+# Preprocessing
+# ---------------------------------------------------------------------
+preprocessing:
+  drop_missing_target:    true
+  drop_missing_aod:       false     # TROPOMI study: AOD is one of many inputs
+  log_transform_pm25:     true
+  standardize_predictors: true
+  vif_threshold:          10
+  savgol_window:          11
+  savgol_polyorder:       3
+  static_predictors:      ["elev", "pop", "doy_sin", "doy_cos"]
+  # TROPOMI gases missing on cloudy days → forward-fill up to this many days
+  tropomi_fill_limit:     3
+
+# ---------------------------------------------------------------------
+# Graph builder (used by ST-GAT Stage 1)
+# ---------------------------------------------------------------------
+graph:
+  distance_sigma_km:   150.0    # Gaussian σ for distance weight (km)
+  distance_threshold:  0.05     # drop edges where distance_weight < threshold
+  wind_alpha:          0.6      # wind alignment weight in combined edge score
+                                # combined = (1-alpha)*dist_w + alpha*wind_w
+  self_loops:          true     # include self-loop (station i → i)
+  directed:            true     # directed edges from wind-source to receptor
+
+# ---------------------------------------------------------------------
+# ST-GAT model (Stage 1)
+# ---------------------------------------------------------------------
+model:
+  seq_len:      14       # days of past context fed to GRU (Isan fire episodes last 2–4 weeks)
+  hidden_dim:   256      # GRU hidden size and GAT hidden size (Option C: was 128)
+  n_heads:      8        # attention heads per GAT layer (Option C: was 4); head_dim = 256/8 = 32
+  n_gat_layers: 3        # stacked GAT layers (Option C: was 2); applies to tuning too via base_model_cfg
+  dropout:      0.2
+  # Training
+  epochs:       150
+  batch_size:   64       # reduced from 128 — larger hidden_dim doubles activation memory
+  lr:           1.0e-3
+  weight_decay: 1.0e-3
+  patience:     20       # early stopping patience (epochs without val improvement)
+  clip_grad:    1.0      # gradient clipping max-norm
+  device:       "auto"   # "auto" → GPU if available, else CPU
+
+# ---------------------------------------------------------------------
+# GWR (Stage 2 — applied to ST-GAT residuals)
+# ---------------------------------------------------------------------
+gwr:
+  kernel:               "gaussian"
+  adaptive:             true
+  bw_search:            "AICc"
+  morans_alpha:         0.05
+  min_stations_per_day: 10      # Isan region station count
+  predictors:           ["aod", "co"]   # AOD + CO as fire tracer in Stage-2
+
+# ---------------------------------------------------------------------
+# Benchmark models
+# ---------------------------------------------------------------------
+benchmarks:
+  xgboost:
+    n_estimators:       [200, 300, 500]
+    max_depth:          [5, 10]
+    learning_rate:      [0.05, 0.1]
+    subsample:          [0.8, 1.0]
+    colsample_bytree:   [0.8, 1.0]
+  rf:
+    n_estimators:       [200, 300, 500]
+    max_depth:          [null, 10, 20]
+    min_samples_leaf:   [1, 2, 4]
+  tabnet:
+    n_d:                [16, 32, 64]    # embedding dimension
+    n_steps:            [3, 5]          # decision steps
+    gamma:              [1.3, 1.5]
+    epochs:             150
+    patience:           20
+    batch_size:         1024
+  stgat:
+    hidden_dim:         [128, 256]      # GRU/GAT hidden size (Option C range)
+    n_heads:            [4, 8]          # attention heads per GAT layer (Option C range)
+    dropout:            [0.1, 0.2]
+    lr:                 [1.0e-3]        # 2×2×2×1 = 8 combos; n_gat_layers=3 comes from
+                                        # model: above via base_model_cfg, not searched here
+    tune_epochs:        40              # reduced-budget epochs used only while
+                                        # tuning, not for the final fit
+    tune_patience:      8
+    val_station_frac:   0.2             # fraction of stations held out to score
+                                        # each candidate (station-based, not row-based)
+
+# ---------------------------------------------------------------------
+# Validation
+# ---------------------------------------------------------------------
+validation:
+  random_kfold:  10
+  site_kfold:    10
+  random_seed:   42
+  stratify_by:
+    season:  true
+    region:  false    # single region (Isan) — no regional split
+
+# ---------------------------------------------------------------------
+# Compute
+# ---------------------------------------------------------------------
+compute:
+  n_jobs: -1             # -1 = all available CPU cores (joblib convention).
+                         # Safe to parallelise fully for CPU-only work:
+                         # XGBoost CV/tuning and GWR's per-day fits.
+  gpu_parallel_jobs: 1   # Max concurrent CUDA contexts for GPU-bound work
+                         # (TabNet tuning/CV). Set to 1 because seq_len=14
+                         # doubles the ST-GAT memory footprint vs. seq_len=7;
+                         # three parallel jobs (the old default) now OOM on
+                         # an 11.6 GB GPU. Raise back to 2 only after
+                         # confirming peak RSS with nvidia-smi during a run.
+
+# ---------------------------------------------------------------------
+# Raster mapping  (stage: map_raster)
+# Generate daily PM2.5 GeoTIFFs for northeastern Thailand then
+# aggregate to monthly / seasonal / annual means.
+#
+# Prerequisite: run gee_extract_grids.py to populate grid_dir with
+#   aod/<date>.tif, co/<date>.tif, elev.tif, pop.tif
+# ---------------------------------------------------------------------
+raster_mapping:
+  enable:        true
+  # "xgb_gwr"   → pixel-by-pixel XGBoost + IDW-interpolated GWR correction.
+  #               Requires all 15 daily predictor rasters from gee_extract_grids.py.
+  # "stgat_gwr" → TPS interpolation of ST-GAT station predictions + GWR correction.
+  #               Requires only aod/ and co/ rasters.
+  model_kind:    "stgat_gwr"
+  grid_dir:      "./data/grids"       # input predictor rasters
+  output_dir:    "./outputs/pm25_predictions"
+  # Isan boundary shapefile for masking output rasters.
+  # 20 northeastern provinces (EPSG:32647 — auto-reprojected to WGS84).
+  boundary_shp:  "./data/shp/01boundary_northeast.shp"
+  # Daily predictor sub-folders in grid_dir/ (doy_sin/doy_cos are computed from
+  # date at runtime — not rasters; include them so they appear in predictor_order).
+  daily_predictors:
+    - "aod"
+    - "no2"
+    - "so2"
+    - "o3"
+    - "co"
+    - "hcho"
+    - "t2m"
+    - "rh"
+    - "ws"
+    - "blh"
+    - "prec"
+    - "ssr"
+    - "sp"
+    - "frp"
+    - "ndvi"
+    - "doy_sin"
+    - "doy_cos"
+  # Static rasters (single file in grid_dir/, no date suffix)
+  static_predictors: ["elev", "pop"]
+  # GWR predictor rasters (used by stgat_gwr path; must match gwr.predictors)
+  gwr_predictors:   ["aod", "co"]
+  k_neighbors_idw:  8                 # IDW neighbourhood for GWR coefficient interpolation
+  skip_existing:    true              # resume interrupted runs
+
+  aggregate:
+    enable:                    true
+    min_valid_days_per_month:  7      # pixels with fewer valid days → NaN
+    min_valid_days_per_year:   180
+    save_monthly:              true
+    save_seasonal:             true
